@@ -720,7 +720,7 @@ AFRAME.registerComponent('spatial-info-panel', {
     modelEl.object3D.getWorldPosition(this.modelWorldPos);
     modelEl.object3D.getWorldScale(this.modelScale);
 
-    const scaleRatio = Math.max(0.5, this.modelScale.y / 2.86);
+    const scaleRatio = Math.max(0.5, this.modelScale.y / 1.63);
     const bob = reducedMotion ? 0 : Math.sin(this.elapsedTime * 1.9) * 0.022 * scaleRatio;
     const rise = (1 - this.animProgress) * -0.14 * scaleRatio;
 
@@ -811,7 +811,7 @@ let modeloColocado = false;
 let rotationStarted = false;
 let rotationRunning = false;
 let currentAnimation = IDLE_ANIMATION;
-let hotspotsEnabled = true;
+let hotspotsEnabled = false;
 let soundEnabled = true;
 let activeHotspotId = null;
 
@@ -1157,6 +1157,7 @@ const hotspotPins = new Map();
 const hotspotWorldPositions = new Map();
 
 function canShowHotspotsUI() {
+  if (!hotspotLayer || !hotspotPinsContainer || !hotspotsToggleButton) return false;
   if (!modelLoaded || modelError || photoModeActive) return false;
   if (scene.is('ar-mode') && !modeloColocado) return false;
   return true;
@@ -1191,6 +1192,7 @@ function setIconButtonState(button, state, label) {
 }
 
 function updateHotspotsControlsUI() {
+  if (!hotspotsToggleButton || !hotspotLayer) return;
   const available = canShowHotspotsUI();
   const label = hotspotsEnabled ? 'Ocultar puntos' : 'Mostrar puntos';
   hotspotsToggleButton.hidden = !available;
@@ -1263,6 +1265,7 @@ function executeActiveHotspotAction() {
 }
 
 function initHotspotPins() {
+  if (!hotspotPinsContainer) return;
   hotspotPinsContainer.replaceChildren();
   hotspotPins.clear();
   hotspotWorldPositions.clear();
@@ -1321,7 +1324,7 @@ hotspotManager = {
 
 initHotspotPins();
 
-hotspotsToggleButton.addEventListener('click', () => {
+hotspotsToggleButton?.addEventListener('click', () => {
   hotspotsEnabled = !hotspotsEnabled;
   updateHotspotsControlsUI();
 });
