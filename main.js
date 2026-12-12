@@ -720,7 +720,7 @@ AFRAME.registerComponent('spatial-info-panel', {
     modelEl.object3D.getWorldPosition(this.modelWorldPos);
     modelEl.object3D.getWorldScale(this.modelScale);
 
-    const scaleRatio = Math.max(0.5, this.modelScale.y / 1.63);
+    const scaleRatio = Math.max(0.5, this.modelScale.y / 1.7);
     const bob = reducedMotion ? 0 : Math.sin(this.elapsedTime * 1.9) * 0.022 * scaleRatio;
     const rise = (1 - this.animProgress) * -0.14 * scaleRatio;
 
@@ -772,7 +772,380 @@ AFRAME.registerComponent('ar-shadow-catcher', {
   }
 });
 
+const LINEAR_TO_SRGB_LUT = new Uint8Array(256);
+for (let i = 0; i < 256; i += 1) {
+  const c = i / 255;
+  const s = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  LINEAR_TO_SRGB_LUT[i] = Math.min(255, Math.max(0, Math.round(s * 255)));
+}
+
+AFRAME.registerComponent('ar-screenshot-capturer', {
+  init: function () {
+    this.pendingResolve = null;
+    this.xrBinding = null;
+    this.xrBindingSession = null;
+    this.blitProgram = null;
+    this.blitVbo = null;
+    this.blitPosLoc = -1;
+    this.blitScaleLoc = null;
+    this.blitTexLoc = null;
+  },
+
+  remove: function () {
+    const gl = this.el.renderer?.getContext?.();
+    if (gl) {
+      if (this.blitProgram) gl.deleteProgram(this.blitProgram);
+      if (this.blitVbo) gl.deleteBuffer(this.blitVbo);
+    }
+    this.blitProgram = null;
+    this.blitVbo = null;
+    this.xrBinding = null;
+    this.xrBindingSession = null;
+  },
+
+  ensureBlitProgram: function (gl) {
+    if (this.blitProgram) return true;
+
+    const vsSource = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = aPos * 0.5 + 0.5;
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+    const fsSource = `
+      precision mediump float;
+      uniform sampler2D uTex;
+      uniform vec2 uUvScale;
+      varying vec2 vUv;
+      void main() {
+        vec2 uv = (vUv - 0.5) * uUvScale + 0.5;
+        gl_FragColor = texture2D(uTex, clamp(uv, 0.0, 1.0));
+      }
+    `;
+
+    const compile = (type, src) => {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, src);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        console.error('Error compilando shader de captura AR:', gl.getShaderInfoLog(shader));
+        gl.deleteShader(shader);
+        return null;
+      }
+      return shader;
+    };
+
+    const vs = compile(gl.VERTEX_SHADER, vsSource);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSource);
+    if (!vs || !fs) return false;
+
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.error('Error enlazando programa de captura AR:', gl.getProgramInfoLog(program));
+      gl.deleteProgram(program);
+      return false;
+    }
+
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 3, -1, -1, 3]),
+      gl.STATIC_DRAW
+    );
+
+    this.blitProgram = program;
+    this.blitVbo = vbo;
+    this.blitPosLoc = gl.getAttribLocation(program, 'aPos');
+    this.blitScaleLoc = gl.getUniformLocation(program, 'uUvScale');
+    this.blitTexLoc = gl.getUniformLocation(program, 'uTex');
+    return true;
+  },
+
+  requestCapture: function () {
+    return new Promise((resolve) => {
+      const renderer = this.el.renderer;
+      if (!renderer) {
+        resolve({ ok: false, reason: 'no-renderer' });
+        return;
+      }
+
+      if (!renderer.xr?.isPresenting) {
+        this.captureDesktop().then(resolve);
+        return;
+      }
+
+      this.pendingResolve = resolve;
+    });
+  },
+
+  copyPixelsToCanvas: function (pixels, width, height, { linearToSrgb = false, opaque = false } = {}) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    const imageData = ctx.createImageData(width, height);
+    const dst = imageData.data;
+    const rowStride = width * 4;
+
+    for (let y = 0; y < height; y += 1) {
+      const srcRow = (height - 1 - y) * rowStride;
+      const dstRow = y * rowStride;
+      for (let x = 0; x < rowStride; x += 4) {
+        if (linearToSrgb) {
+          dst[dstRow + x] = LINEAR_TO_SRGB_LUT[pixels[srcRow + x]];
+          dst[dstRow + x + 1] = LINEAR_TO_SRGB_LUT[pixels[srcRow + x + 1]];
+          dst[dstRow + x + 2] = LINEAR_TO_SRGB_LUT[pixels[srcRow + x + 2]];
+        } else {
+          dst[dstRow + x] = pixels[srcRow + x];
+          dst[dstRow + x + 1] = pixels[srcRow + x + 1];
+          dst[dstRow + x + 2] = pixels[srcRow + x + 2];
+        }
+        dst[dstRow + x + 3] = opaque ? 255 : pixels[srcRow + x + 3];
+      }
+    }
+
+    ctx.putImageData(imageData, 0, 0);
+    return canvas;
+  },
+
+  captureDesktop: function () {
+    const renderer = this.el.renderer;
+    const camera = this.el.camera;
+    if (!renderer || !camera) {
+      return Promise.resolve({ ok: false, reason: 'no-camera' });
+    }
+
+    try {
+      const videoEl = document.querySelector('#camera-bg');
+      const useVideoBg =
+        Boolean(videoEl) &&
+        !videoEl.hidden &&
+        videoEl.readyState >= 2 &&
+        videoEl.videoWidth > 0 &&
+        videoEl.videoHeight > 0;
+
+      const prevClearAlpha = renderer.getClearAlpha();
+      if (useVideoBg) {
+        renderer.setClearColor(0x000000, 0);
+      }
+      renderer.render(this.el.object3D, camera);
+      const srcCanvas = renderer.domElement;
+      if (useVideoBg) {
+        renderer.setClearAlpha(prevClearAlpha);
+      }
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = srcCanvas.width;
+      outCanvas.height = srcCanvas.height;
+      const outCtx = outCanvas.getContext('2d');
+
+      if (useVideoBg) {
+        // Draw rear camera feed with exact object-fit: cover crop
+        const vidW = videoEl.videoWidth;
+        const vidH = videoEl.videoHeight;
+        const vidAspect = vidW / vidH;
+        const outAspect = outCanvas.width / outCanvas.height;
+
+        let sx = 0;
+        let sy = 0;
+        let sWidth = vidW;
+        let sHeight = vidH;
+
+        if (vidAspect > outAspect) {
+          sWidth = vidH * outAspect;
+          sx = (vidW - sWidth) / 2;
+        } else {
+          sHeight = vidW / outAspect;
+          sy = (vidH - sHeight) / 2;
+        }
+
+        outCtx.drawImage(videoEl, sx, sy, sWidth, sHeight, 0, 0, outCanvas.width, outCanvas.height);
+      }
+
+      outCtx.drawImage(srcCanvas, 0, 0, outCanvas.width, outCanvas.height);
+
+      return new Promise((resolve) => {
+        outCanvas.toBlob(
+          (blob) =>
+            resolve(
+              blob ? { ok: true, blob, hasCameraFeed: useVideoBg } : { ok: false, reason: 'blob' }
+            ),
+          'image/png'
+        );
+      });
+    } catch (error) {
+      console.error('Error al capturar vista 3D:', error);
+      return Promise.resolve({ ok: false, reason: 'render-error' });
+    }
+  },
+
+  captureXRFrame: function () {
+    const THREE = AFRAME.THREE;
+    const renderer = this.el.renderer;
+    const gl = renderer.getContext();
+    const xrFrame = this.el.frame;
+    const session = renderer.xr.getSession();
+    const refSpace = renderer.xr.getReferenceSpace();
+
+    const rawW = gl.drawingBufferWidth || window.innerWidth;
+    const rawH = gl.drawingBufferHeight || window.innerHeight;
+    const maxDim = 1440;
+    const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+    const captureW = Math.max(2, Math.round(rawW * scale));
+    const captureH = Math.max(2, Math.round(rawH * scale));
+
+    const prevRT = renderer.getRenderTarget();
+    const prevXR = renderer.xr.enabled;
+    const prevAutoClear = renderer.autoClear;
+    const prevClearAlpha = renderer.getClearAlpha();
+
+    let camCanvas = null;
+    let sceneCanvas = null;
+    let hasCameraFeed = false;
+
+    const rtOptions = {
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false
+    };
+    const captureRT = new THREE.WebGLRenderTarget(captureW, captureH, rtOptions);
+
+    try {
+      // 1. Capture live real-world camera feed via WebXR Raw Camera Access if available
+      if (xrFrame && session && refSpace && typeof window.XRWebGLBinding === 'function') {
+        if (!this.xrBinding || this.xrBindingSession !== session) {
+          this.xrBinding = new window.XRWebGLBinding(session, gl);
+          this.xrBindingSession = session;
+        }
+
+        const viewerPose = xrFrame.getViewerPose(refSpace);
+        const view = viewerPose?.views?.[0];
+        if (view?.camera && typeof this.xrBinding.getCameraImage === 'function') {
+          const cameraTexture = this.xrBinding.getCameraImage(view.camera);
+          if (cameraTexture && this.ensureBlitProgram(gl)) {
+            const camW = view.camera.width || captureW;
+            const camH = view.camera.height || captureH;
+            const camAspect = camW / camH;
+            const vpAspect = captureW / captureH;
+            const uvScaleX = camAspect > vpAspect ? vpAspect / camAspect : 1;
+            const uvScaleY = camAspect > vpAspect ? 1 : camAspect / vpAspect;
+
+            renderer.xr.enabled = false;
+            renderer.setRenderTarget(captureRT);
+            renderer.setClearColor(0x000000, 1);
+            renderer.clear(true, true, true);
+
+            gl.viewport(0, 0, captureW, captureH);
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
+            gl.disable(gl.CULL_FACE);
+            gl.disable(gl.SCISSOR_TEST);
+
+            gl.useProgram(this.blitProgram);
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.blitVbo);
+            gl.enableVertexAttribArray(this.blitPosLoc);
+            gl.vertexAttribPointer(this.blitPosLoc, 2, gl.FLOAT, false, 0, 0);
+
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+            gl.uniform1i(this.blitTexLoc, 0);
+            gl.uniform2f(this.blitScaleLoc, uvScaleX, uvScaleY);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            renderer.resetState();
+
+            const camPixels = new Uint8Array(captureW * captureH * 4);
+            renderer.readRenderTargetPixels(captureRT, 0, 0, captureW, captureH, camPixels);
+            camCanvas = this.copyPixelsToCanvas(camPixels, captureW, captureH, {
+              linearToSrgb: false,
+              opaque: true
+            });
+            hasCameraFeed = true;
+          }
+        }
+      }
+
+      // 2. Render 3D scene from the exact active XR camera view
+      const xrArrayCam = renderer.xr.getCamera();
+      const activeViewCam = xrArrayCam?.cameras?.[0] || xrArrayCam || this.el.camera;
+
+      renderer.xr.enabled = false;
+      renderer.autoClear = false;
+      renderer.setRenderTarget(captureRT);
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, true);
+      renderer.render(this.el.object3D, activeViewCam);
+
+      const scenePixels = new Uint8Array(captureW * captureH * 4);
+      renderer.readRenderTargetPixels(captureRT, 0, 0, captureW, captureH, scenePixels);
+      sceneCanvas = this.copyPixelsToCanvas(scenePixels, captureW, captureH, {
+        linearToSrgb: true,
+        opaque: false
+      });
+    } catch (error) {
+      console.error('Error al capturar frame AR:', error);
+    } finally {
+      renderer.setClearAlpha(prevClearAlpha);
+      renderer.autoClear = prevAutoClear;
+      renderer.xr.enabled = prevXR;
+      renderer.setRenderTarget(prevRT);
+      renderer.resetState();
+      captureRT.dispose();
+    }
+
+    if (!sceneCanvas) {
+      return Promise.resolve({ ok: false, reason: 'capture-failed' });
+    }
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = captureW;
+    outCanvas.height = captureH;
+    const outCtx = outCanvas.getContext('2d');
+    if (camCanvas) {
+      outCtx.drawImage(camCanvas, 0, 0);
+    }
+    outCtx.drawImage(sceneCanvas, 0, 0);
+
+    return new Promise((resolve) => {
+      outCanvas.toBlob(
+        (blob) =>
+          resolve(blob ? { ok: true, blob, hasCameraFeed } : { ok: false, reason: 'blob-error' }),
+        'image/png'
+      );
+    });
+  },
+
+  tock: function () {
+    if (!this.pendingResolve) return;
+    const resolve = this.pendingResolve;
+    this.pendingResolve = null;
+
+    if (!this.el.renderer?.xr?.isPresenting) {
+      this.captureDesktop().then(resolve);
+      return;
+    }
+
+    this.captureXRFrame().then(resolve);
+  }
+});
+
 const scene = document.querySelector('a-scene');
+const mainCameraEl = document.querySelector('#main-camera');
+const cameraBgVideo = document.querySelector('#camera-bg');
+const skyEl = document.querySelector('#escena-cielo');
 const ui = document.querySelector('#ui');
 const uiPanel = document.querySelector('.ui-panel');
 const loadingIndicator = document.querySelector('#loading-indicator');
@@ -781,7 +1154,11 @@ const arStatus = document.querySelector('#ar-status');
 const arButton = document.querySelector('#ar-button');
 const rotationButton = document.querySelector('#rotation-button');
 const photoModeButton = document.querySelector('#photo-mode-button');
+const photoControls = document.querySelector('#photo-controls');
+const captureButton = document.querySelector('#capture-button');
 const exitPhotoModeButton = document.querySelector('#exit-photo-mode');
+const cameraFlash = document.querySelector('#camera-flash');
+const captureToast = document.querySelector('#capture-toast');
 const marcador = document.querySelector('#marcador');
 const destinoMarcador = document.querySelector('#destino-marcador');
 const modelo = document.querySelector('#modelo');
@@ -795,7 +1172,13 @@ const hotspotAnnouncer = document.querySelector('#hotspot-announcer');
 const hotspotsToggleButton = document.querySelector('#hotspots-toggle');
 const cameraWorldPos = new AFRAME.THREE.Vector3();
 let arSupported = false;
+let cameraFallbackSupported = Boolean(navigator.mediaDevices?.getUserMedia);
+let cameraARActive = false;
+let cameraStream = null;
 let arCheckDone = false;
+const DEFAULT_MODEL_SCALE = 1.7;
+const DEFAULT_CAMERA_Z = 3.5;
+let currentCameraZ = DEFAULT_CAMERA_Z;
 let modelLoaded = Boolean(modelo.getObject3D('mesh'));
 let modelError = false;
 const IDLE_ANIMATION = 'Idle';
@@ -807,6 +1190,8 @@ let completedAction = null;
 let photoModeActive = false;
 let arToastTimer = null;
 let throwSoundTimer = null;
+let captureToastTimer = null;
+let isCapturing = false;
 let modeloColocado = false;
 let rotationStarted = false;
 let rotationRunning = false;
@@ -1341,19 +1726,96 @@ document.addEventListener('keydown', (event) => {
 });
 
 function isInteractiveUIElement(target) {
-  return target instanceof Element && Boolean(target.closest('button, .ui-panel'));
+  return target instanceof Element && Boolean(target.closest('button, .ui-panel, .photo-controls'));
 }
 
+const activePointers = new Map();
+const groundRaycaster = new AFRAME.THREE.Raycaster();
+const groundPointerNdc = new AFRAME.THREE.Vector2();
+const virtualGroundPlane = new AFRAME.THREE.Plane(new AFRAME.THREE.Vector3(0, 1, 0), 0);
+const virtualGroundHit = new AFRAME.THREE.Vector3();
+
 let canvasPointerDown = null;
+let lastDragX = 0;
+let isDraggingModel = false;
+let pinchStartDistance = 0;
+let pinchStartScale = DEFAULT_MODEL_SCALE;
+let pinchStartCameraZ = DEFAULT_CAMERA_Z;
+
+function getPinchDistance() {
+  const pts = Array.from(activePointers.values());
+  if (pts.length < 2) return 0;
+  return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+}
+
+function raycastVirtualGround(clientX, clientY) {
+  const camera = scene.camera;
+  const rect = scene.canvas?.getBoundingClientRect();
+  const width = rect?.width || window.innerWidth;
+  const height = rect?.height || window.innerHeight;
+  if (!camera || !width || !height) return null;
+
+  const localX = rect ? clientX - rect.left : clientX;
+  const localY = rect ? clientY - rect.top : clientY;
+  groundPointerNdc.set((localX / width) * 2 - 1, -(localY / height) * 2 + 1);
+  groundRaycaster.setFromCamera(groundPointerNdc, camera);
+
+  if (!groundRaycaster.ray.intersectPlane(virtualGroundPlane, virtualGroundHit)) {
+    return null;
+  }
+
+  // Keep destination comfortably inside visible camera framing
+  if (virtualGroundHit.z > -0.8 || virtualGroundHit.z < -7.5) return null;
+  virtualGroundHit.x = AFRAME.THREE.MathUtils.clamp(virtualGroundHit.x, -2.6, 2.6);
+  virtualGroundHit.z = AFRAME.THREE.MathUtils.clamp(virtualGroundHit.z, -6.5, -0.9);
+  virtualGroundHit.y = 0;
+  return virtualGroundHit.clone();
+}
+
 window.addEventListener('pointermove', (event) => {
   const panel = getSpatialPanelComponent();
-  if (!panel || !activeHotspotId) return;
-  if (isInteractiveUIElement(event.target)) {
-    panel.setHoveredZone(null);
+  if (panel && activeHotspotId) {
+    if (isInteractiveUIElement(event.target)) {
+      panel.setHoveredZone(null);
+    } else {
+      const hit = panel.raycastClientPoint(event.clientX, event.clientY);
+      panel.setHoveredZone(hit?.zoneId || null);
+    }
+  }
+
+  if (scene.is('ar-mode') || !activePointers.has(event.pointerId)) return;
+
+  activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+  if (activePointers.size === 2 && pinchStartDistance > 10) {
+    const dist = getPinchDistance();
+    const factor = dist / pinchStartDistance;
+    isDraggingModel = true;
+
+    if (cameraARActive) {
+      const nextScale = AFRAME.THREE.MathUtils.clamp(pinchStartScale * factor, 0.6, 2.5);
+      modelo.object3D.scale.setScalar(nextScale);
+    } else if (mainCameraEl) {
+      currentCameraZ = AFRAME.THREE.MathUtils.clamp(pinchStartCameraZ / factor, 1.8, 6.0);
+      mainCameraEl.object3D.position.z = currentCameraZ;
+    }
     return;
   }
-  const hit = panel.raycastClientPoint(event.clientX, event.clientY);
-  panel.setHoveredZone(hit?.zoneId || null);
+
+  if (activePointers.size === 1 && canvasPointerDown) {
+    const totalDist = Math.hypot(
+      event.clientX - canvasPointerDown.x,
+      event.clientY - canvasPointerDown.y
+    );
+    if (totalDist >= 8) {
+      isDraggingModel = true;
+      const dx = event.clientX - lastDragX;
+      modelo.components['walk-to-target']?.stop(false);
+      stopRotation();
+      modelo.object3D.rotation.y += dx * 0.011;
+    }
+    lastDragX = event.clientX;
+  }
 });
 
 window.addEventListener('pointerdown', (event) => {
@@ -1361,42 +1823,182 @@ window.addEventListener('pointerdown', (event) => {
     canvasPointerDown = null;
     return;
   }
-  canvasPointerDown = { x: event.clientX, y: event.clientY };
+
+  activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+  if (activePointers.size === 1) {
+    canvasPointerDown = { x: event.clientX, y: event.clientY, time: performance.now() };
+    lastDragX = event.clientX;
+    isDraggingModel = false;
+  } else if (activePointers.size === 2) {
+    pinchStartDistance = getPinchDistance();
+    pinchStartScale = modelo.object3D.scale.y || DEFAULT_MODEL_SCALE;
+    pinchStartCameraZ = currentCameraZ;
+    isDraggingModel = true;
+  }
+});
+
+function clearPointer(pointerId) {
+  activePointers.delete(pointerId);
+  if (activePointers.size < 2) {
+    pinchStartDistance = 0;
+  }
+  if (activePointers.size === 0) {
+    isDraggingModel = false;
+  }
+}
+
+window.addEventListener('pointercancel', (event) => {
+  clearPointer(event.pointerId);
+  canvasPointerDown = null;
 });
 
 window.addEventListener('pointerup', (event) => {
-  if (!canvasPointerDown || !activeHotspotId) return;
-  const dist = Math.hypot(
-    event.clientX - canvasPointerDown.x,
-    event.clientY - canvasPointerDown.y
-  );
-  canvasPointerDown = null;
-  if (dist >= 8) return;
+  const downInfo = canvasPointerDown;
+  const wasDragging = isDraggingModel;
+  clearPointer(event.pointerId);
 
-  const panel = getSpatialPanelComponent();
-  const hit = panel?.raycastClientPoint(event.clientX, event.clientY);
-  if (hit?.hitPanel) {
-    lastSpatialPanelTapTime = performance.now();
-    if (hit.zoneId === 'close') {
-      closeHotspotCard({ restoreFocus: false });
-    } else if (hit.zoneId === 'prev') {
-      stepHotspot(-1);
-    } else if (hit.zoneId === 'next') {
-      stepHotspot(1);
-    } else if (hit.zoneId === 'action') {
-      executeActiveHotspotAction();
+  if (!downInfo || activePointers.size > 0) return;
+  canvasPointerDown = null;
+
+  const dist = Math.hypot(event.clientX - downInfo.x, event.clientY - downInfo.y);
+  if (wasDragging || dist >= 10) return;
+
+  if (activeHotspotId) {
+    const panel = getSpatialPanelComponent();
+    const hit = panel?.raycastClientPoint(event.clientX, event.clientY);
+    if (hit?.hitPanel) {
+      lastSpatialPanelTapTime = performance.now();
+      if (hit.zoneId === 'close') {
+        closeHotspotCard({ restoreFocus: false });
+      } else if (hit.zoneId === 'prev') {
+        stepHotspot(-1);
+      } else if (hit.zoneId === 'next') {
+        stepHotspot(1);
+      } else if (hit.zoneId === 'action') {
+        executeActiveHotspotAction();
+      }
+      return;
     }
+
+    closeHotspotCard();
     return;
   }
 
-  closeHotspotCard();
+  if (cameraARActive && !photoModeActive) {
+    const groundTarget = raycastVirtualGround(event.clientX, event.clientY);
+    if (groundTarget) {
+      stopRotation();
+      animationButton.disabled = false;
+      modelo.components['walk-to-target']?.walkTo(groundTarget);
+    }
+  }
 });
+
+window.addEventListener(
+  'wheel',
+  (event) => {
+    if (scene.is('ar-mode') || isInteractiveUIElement(event.target)) return;
+    if (cameraARActive) {
+      const nextScale = AFRAME.THREE.MathUtils.clamp(
+        modelo.object3D.scale.y * (event.deltaY > 0 ? 0.94 : 1.06),
+        0.6,
+        2.5
+      );
+      modelo.object3D.scale.setScalar(nextScale);
+    } else if (mainCameraEl) {
+      currentCameraZ = AFRAME.THREE.MathUtils.clamp(
+        currentCameraZ + event.deltaY * 0.0025,
+        1.8,
+        6.0
+      );
+      mainCameraEl.object3D.position.z = currentCameraZ;
+    }
+  },
+  { passive: true }
+);
 
 function setPhotoMode(active) {
   photoModeActive = active;
   uiPanel.hidden = active;
-  exitPhotoModeButton.hidden = !active;
+  photoControls.hidden = !active;
   updateHotspotsControlsUI();
+}
+
+function showCaptureToast(message) {
+  if (!captureToast) return;
+  if (captureToastTimer !== null) {
+    clearTimeout(captureToastTimer);
+    captureToastTimer = null;
+  }
+  captureToast.textContent = message;
+  captureToast.hidden = false;
+  captureToastTimer = window.setTimeout(() => {
+    captureToast.hidden = true;
+    captureToastTimer = null;
+  }, 2800);
+}
+
+function triggerCameraFlash() {
+  if (!cameraFlash) return;
+  cameraFlash.classList.remove('is-flashing');
+  void cameraFlash.offsetWidth;
+  cameraFlash.classList.add('is-flashing');
+  cameraFlash.addEventListener(
+    'animationend',
+    () => cameraFlash.classList.remove('is-flashing'),
+    { once: true }
+  );
+}
+
+function downloadCapturedBlob(blob) {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
+    now.getHours()
+  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const filename = `argaleria-${stamp}.png`;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function handleScreenshotCapture() {
+  if (isCapturing) return;
+
+  const capturer = scene.components?.['ar-screenshot-capturer'];
+  if (!capturer) {
+    showCaptureToast('No se pudo iniciar la captura.');
+    return;
+  }
+
+  isCapturing = true;
+  captureButton.disabled = true;
+  spatialAudio.unlock();
+
+  try {
+    const result = await capturer.requestCapture();
+    if (result?.ok && result.blob) {
+      triggerCameraFlash();
+      spatialAudio.playAt('brillo', modelo, { volume: 0.65, playbackRate: 1.45 });
+      downloadCapturedBlob(result.blob);
+      if (scene.is('ar-mode') && !result.hasCameraFeed) {
+        showCaptureToast('Captura guardada (personaje PNG; este navegador no expone la cámara AR).');
+      } else {
+        showCaptureToast('Captura de pantalla guardada.');
+      }
+    } else {
+      showCaptureToast('No se pudo guardar la captura. Inténtalo de nuevo.');
+    }
+  } finally {
+    isCapturing = false;
+    captureButton.disabled = false;
+  }
 }
 
 function clearThrowSoundTimer() {
@@ -1423,8 +2025,12 @@ function scheduleARToastOffsetReset() {
   }, 5000);
 }
 
+function isInAnyARMode() {
+  return scene.is('ar-mode') || cameraARActive;
+}
+
 function updateControlsVisibility() {
-  if (scene.is('ar-mode')) {
+  if (isInAnyARMode()) {
     rotationButton.hidden = true;
     photoModeButton.hidden = false;
     animationButton.hidden = false;
@@ -1432,16 +2038,24 @@ function updateControlsVisibility() {
     return;
   }
 
-  if (arCheckDone && !arSupported) {
+  if (arCheckDone && !arSupported && !cameraFallbackSupported) {
     rotationButton.hidden = false;
-    photoModeButton.hidden = true;
+    photoModeButton.hidden = false;
+    animationButton.hidden = false;
+    uiPanel.classList.remove('is-ar-ready');
+    return;
+  }
+
+  if (arCheckDone && !arSupported && cameraFallbackSupported) {
+    rotationButton.hidden = false;
+    photoModeButton.hidden = false;
     animationButton.hidden = false;
     uiPanel.classList.remove('is-ar-ready');
     return;
   }
 
   rotationButton.hidden = true;
-  photoModeButton.hidden = true;
+  photoModeButton.hidden = false;
   animationButton.hidden = false;
   uiPanel.classList.add('is-ar-ready');
 }
@@ -1463,7 +2077,7 @@ function updateLoadingAndARButton() {
   updateControlsVisibility();
   updateHotspotsControlsUI();
 
-  if (scene.is('ar-mode')) return;
+  if (isInAnyARMode()) return;
 
   if (!arCheckDone) {
     arButton.disabled = true;
@@ -1471,7 +2085,7 @@ function updateLoadingAndARButton() {
     return;
   }
 
-  if (!arSupported) {
+  if (!arSupported && !cameraFallbackSupported) {
     arButton.disabled = true;
     setIconButtonState(arButton, 'unavailable', 'AR no disponible');
     return;
@@ -1490,7 +2104,11 @@ function updateLoadingAndARButton() {
   }
 
   arButton.disabled = false;
-  setIconButtonState(arButton, 'ready', 'Iniciar AR');
+  setIconButtonState(
+    arButton,
+    'ready',
+    arSupported ? 'Iniciar AR' : 'Iniciar Modo Cámara AR'
+  );
 }
 
 function resolveClipName(preferredName, fallbackIndex = 0) {
@@ -1542,6 +2160,10 @@ modelo.addEventListener('model-error', (event) => {
 
 photoModeButton.addEventListener('click', () => {
   setPhotoMode(true);
+});
+
+captureButton.addEventListener('click', () => {
+  handleScreenshotCapture();
 });
 
 exitPhotoModeButton.addEventListener('click', () => {
@@ -1596,12 +2218,141 @@ function showFallbackControls() {
   uiPanel.classList.remove('is-start-screen');
 }
 
+async function enterCameraAR() {
+  if (cameraARActive) return;
+
+  arButton.disabled = true;
+  showARStatus('Activando cámara AR…', true);
+
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
+      },
+      audio: false
+    });
+
+    cameraBgVideo.srcObject = cameraStream;
+    cameraBgVideo.hidden = false;
+    await cameraBgVideo.play();
+
+    cameraARActive = true;
+    document.body.classList.add('is-camera-ar');
+
+    if (scene.renderer) {
+      scene.renderer.setClearColor(0x000000, 0);
+    }
+
+    stopRotation();
+    clearThrowSoundTimer();
+    modelo.components['walk-to-target']?.stop(false);
+    setModelAnimation(IDLE_ANIMATION);
+    animationButton.disabled = false;
+
+    if (skyEl) skyEl.setAttribute('visible', false);
+    plataforma.setAttribute('visible', false);
+    marcador.setAttribute('visible', false);
+    destinoMarcador.setAttribute('visible', false);
+
+    modelo.object3D.position.set(0, 0, -2.2);
+    modelo.object3D.rotation.set(0, 0, 0);
+    modelo.object3D.scale.setScalar(1.35);
+    modelo.setAttribute('visible', true);
+    modelo.object3D.visible = true;
+
+    if (mainCameraEl) {
+      currentCameraZ = DEFAULT_CAMERA_Z;
+      mainCameraEl.object3D.position.set(0, 1.35, currentCameraZ);
+      mainCameraEl.object3D.rotation.set(0, 0, 0);
+    }
+
+    updateShadowCatcherPosition(modelo.object3D.position);
+    shadowCatcher.setAttribute('visible', true);
+
+    setIconButtonState(arButton, 'exit', 'Salir de Modo Cámara AR');
+    arButton.disabled = false;
+    updateControlsVisibility();
+    updateHotspotsControlsUI();
+    uiPanel.classList.remove('is-start-screen');
+    showARStatus('Toca para mover al personaje, arrastra para girar o pellizca para ajustar tamaño.');
+    spatialAudio.unlock();
+    spatialAudio.playAt('brillo', modelo, { volume: 0.8, playbackRate: 1 });
+    syncIdleSpatialAudio();
+  } catch (error) {
+    console.error('No se pudo activar la cámara AR:', error);
+    exitCameraAR({ keepStatus: true });
+    showARStatus(
+      'No se pudo abrir la cámara. Comprueba los permisos o ábrelo en Chrome (Android) / Safari (iPhone).'
+    );
+    arButton.disabled = false;
+  }
+}
+
+function exitCameraAR({ keepStatus = false } = {}) {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((track) => track.stop());
+    cameraStream = null;
+  }
+
+  if (cameraBgVideo) {
+    cameraBgVideo.pause();
+    cameraBgVideo.srcObject = null;
+    cameraBgVideo.hidden = true;
+  }
+
+  cameraARActive = false;
+  document.body.classList.remove('is-camera-ar');
+  setPhotoMode(false);
+  clearThrowSoundTimer();
+  stopRotation();
+  modelo.components['walk-to-target']?.stop(false);
+  setModelAnimation(IDLE_ANIMATION);
+  animationButton.disabled = false;
+
+  if (skyEl) skyEl.setAttribute('visible', true);
+  plataforma.setAttribute('position', '0 -0.06 -2');
+  plataforma.setAttribute('visible', true);
+  shadowCatcher.setAttribute('visible', false);
+  marcador.setAttribute('visible', false);
+  destinoMarcador.setAttribute('visible', false);
+
+  modelo.object3D.position.set(0, 0, -2);
+  modelo.object3D.rotation.set(0, 0, 0);
+  modelo.object3D.scale.setScalar(DEFAULT_MODEL_SCALE);
+  modelo.setAttribute('visible', true);
+  modelo.object3D.visible = true;
+
+  if (mainCameraEl) {
+    currentCameraZ = DEFAULT_CAMERA_Z;
+    mainCameraEl.object3D.position.set(0, 1.35, currentCameraZ);
+  }
+
+  updateLoadingAndARButton();
+  uiPanel.classList.add('is-start-screen');
+  if (!keepStatus) {
+    arStatus.hidden = true;
+  }
+  syncIdleSpatialAudio();
+}
+
+window.addEventListener('pagehide', () => {
+  if (cameraARActive) {
+    exitCameraAR({ keepStatus: true });
+  }
+});
+
 async function checkARSupport() {
   if (!navigator.xr) {
     arSupported = false;
     arCheckDone = true;
     updateLoadingAndARButton();
-    showARStatus('AR no está disponible. Abre esta experiencia en un navegador compatible y mediante HTTPS.');
+    if (cameraFallbackSupported) {
+      showARStatus('Toca AR para activar el Modo Cámara compatible con este dispositivo.');
+    } else {
+      showARStatus('AR no está disponible. Puedes explorar al personaje en 3D interactivo.');
+    }
     showFallbackControls();
     return;
   }
@@ -1613,7 +2364,11 @@ async function checkARSupport() {
     arSupported = false;
     arCheckDone = true;
     updateLoadingAndARButton();
-    showARStatus('No se pudo comprobar si este dispositivo admite AR. Recarga la página e inténtalo nuevamente.');
+    if (cameraFallbackSupported) {
+      showARStatus('Toca AR para activar el Modo Cámara compatible con este dispositivo.');
+    } else {
+      showARStatus('No se pudo comprobar AR. Puedes explorar al personaje en 3D interactivo.');
+    }
     showFallbackControls();
     return;
   }
@@ -1622,7 +2377,11 @@ async function checkARSupport() {
 
   if (!arSupported) {
     updateLoadingAndARButton();
-    showARStatus('Este dispositivo o navegador no admite experiencias AR.');
+    if (cameraFallbackSupported) {
+      showARStatus('Toca AR para activar el Modo Cámara compatible con este dispositivo.');
+    } else {
+      showARStatus('Este dispositivo no admite AR. Explora al personaje girándolo en 3D.');
+    }
     showFallbackControls();
     return;
   }
@@ -1643,8 +2402,17 @@ arButton.addEventListener('click', async () => {
     return;
   }
 
+  if (cameraARActive) {
+    exitCameraAR();
+    return;
+  }
+
   if (!arSupported) {
-    showARStatus('Este dispositivo o navegador no admite experiencias AR.');
+    if (cameraFallbackSupported) {
+      await enterCameraAR();
+    } else {
+      showARStatus('Este dispositivo o navegador no admite cámara ni AR.');
+    }
     return;
   }
 
@@ -1655,6 +2423,10 @@ arButton.addEventListener('click', async () => {
     await scene.enterVR(true);
   } catch (error) {
     console.error('No se pudo iniciar el modo AR:', error);
+    if (cameraFallbackSupported) {
+      await enterCameraAR();
+      return;
+    }
     showARStatus('No se pudo iniciar AR. Comprueba los permisos y que el dispositivo sea compatible.');
     arButton.disabled = false;
   }
@@ -1810,6 +2582,8 @@ modelo.addEventListener('walk-arrived', () => {
   spatialAudio.playAt('brillo', modelo, { volume: 0.55, playbackRate: 1.05 });
   if (scene.is('ar-mode')) {
     showARStatus('Personaje en posición. Toca otro lugar de la superficie para moverlo.');
+  } else if (cameraARActive) {
+    showARStatus('Toca para mover al personaje, arrastra para girar o pellizca para ajustar tamaño.');
   }
 });
 
